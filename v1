@@ -1,0 +1,767 @@
+#region Using declarations
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.ComponentModel.DataAnnotations;
+using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Xml.Serialization;
+using NinjaTrader.Cbi;
+using NinjaTrader.Gui;
+using NinjaTrader.Gui.Chart;
+using NinjaTrader.Gui.SuperDom;
+using NinjaTrader.Gui.Tools;
+using NinjaTrader.Data;
+using NinjaTrader.NinjaScript;
+using NinjaTrader.Core.FloatingPoint;
+using NinjaTrader.NinjaScript.Indicators;
+using NinjaTrader.NinjaScript.DrawingTools;
+#endregion
+
+namespace NinjaTrader.NinjaScript.Strategies
+{
+    public class EstrategiaMultiframeTaponV1 : Strategy
+    {
+        #region Variables
+        // Variables de posición y trailing
+        private double entryPrice;
+        private bool isTrailingActive;
+        private bool breakEvenActivated;
+        private string posicionActual = "ninguna";
+        private bool esperandoCierre = false;
+        private string proximaDireccion = "ninguna";
+
+        // Control de órdenes
+        private bool orderSubmissionInProgress = false;
+        private int barsWithoutOrderActivity = 0;
+
+        // Variables para cooldown
+        private bool waitingForFlatConfirmation;
+        private bool pendingLongSignal;
+        private bool pendingShortSignal;
+        private int barsAfterPositionClose;
+        private int cooldownBars = 2;
+
+        // Detección de patrones Renko
+        private bool longPatternDetected;
+        private bool shortPatternDetected;
+        private int patternDetectionBar;
+
+        // Control de nuevos ladrillos Renko
+        private double lastRenkoClose = 0;
+        private bool newRenkoBrick = false;
+        private string lastRenkoBrickDirection = "ninguna";
+
+        // Multi-timeframe control
+        private bool renkoDataLoaded = false;
+
+        // Enum para tipos de entradas
+        public enum TipoEntradasPermitidas
+        {
+            SoloLong,
+            SoloShort,
+            Ambas
+        }
+        #endregion
+
+        protected override void OnStateChange()
+        {
+            if (State == State.SetDefaults)
+            {
+                Description = @"EstrategiaMultiframeTaponV1 - Multi-Timeframe: Renko para señales, 1min para ejecución";
+                Name = "EstrategiaMultiframeTaponV1";
+                Calculate = Calculate.OnBarClose; // Usar OnBarClose para mejor estabilidad MTF
+                EntriesPerDirection = 1;
+                EntryHandling = EntryHandling.AllEntries;
+                IsExitOnSessionCloseStrategy = true;
+                ExitOnSessionCloseSeconds = 30;
+                IsFillLimitOnTouch = false;
+                MaximumBarsLookBack = MaximumBarsLookBack.TwoHundredFiftySix;
+                OrderFillResolution = OrderFillResolution.Standard;
+                Slippage = 0;
+                StartBehavior = StartBehavior.WaitUntilFlat;
+                TimeInForce = TimeInForce.Gtc;
+                TraceOrders = false;
+                RealtimeErrorHandling = RealtimeErrorHandling.StopCancelClose;
+                StopTargetHandling = StopTargetHandling.PerEntryExecution;
+                BarsRequiredToTrade = 5;
+                IsInstantiatedOnEachOptimizationIteration = true;
+
+                // Parámetros por defecto - INICIALIZAR PRIMERO
+                TamañoRenko = 20;
+                OffsetEntrada = 2;
+                NumeroContratos = 1;
+                StopLossTicks = 30;
+                OffsetBreakeven = 3;
+                PasoTrailing = 15;
+                ActivarTrailing = true;
+                MostrarSeñales = true;
+                ActivarCooldown = true;
+                CooldownBars = 2;
+                TipoEntradas = TipoEntradasPermitidas.Ambas;
+            }
+            else if (State == State.Configure)
+            {
+                // CORRECCIÓN: Mover AddDataSeries a State.Configure después de que las propiedades estén inicializadas
+                AddDataSeries(BarsPeriodType.Renko, TamañoRenko);
+                Print($"Serie Renko agregada con tamaño: {TamañoRenko}");
+            }
+            else if (State == State.DataLoaded)
+            {
+                // Verificar que las series estén correctamente cargadas
+                if (BarsArray.Length < 2)
+                {
+                    Print("ERROR: No se pudo cargar la serie Renko");
+                    return;
+                }
+
+                Print($"Estrategia V4 iniciada correctamente:");
+                Print($"- Serie Primaria (BarsArray[0]): {BarsPeriods[0]}");
+                Print($"- Serie Renko (BarsArray[1]): {BarsPeriods[1]}");
+
+                ResetAllVariables();
+                cooldownBars = CooldownBars;
+                renkoDataLoaded = true;
+            }
+        }
+
+        protected override void OnBarUpdate()
+        {
+            // Verificar que tengamos datos suficientes en ambas series
+            if (!renkoDataLoaded || BarsArray.Length < 2)
+                return;
+
+            // Verificar barras mínimas necesarias
+            if (CurrentBars[0] < BarsRequiredToTrade || CurrentBars[1] < BarsRequiredToTrade)
+                return;
+
+            try
+            {
+                // Procesar según la serie que se actualiza
+                if (BarsInProgress == 0) // Serie primaria (1min o principal)
+                {
+                    // Lógica de ejecución y gestión de posiciones en serie primaria
+                    ProcesarSeriePrimaria();
+                }
+                else if (BarsInProgress == 1) // Serie Renko
+                {
+                    // Lógica de señales en serie Renko
+                    ProcesarSerieRenko();
+                }
+            }
+            catch (Exception ex)
+            {
+                Print($"Error en OnBarUpdate: {ex.Message}");
+            }
+        }
+
+        #region Procesamiento Multi-Timeframe
+        private void ProcesarSeriePrimaria()
+        {
+            barsWithoutOrderActivity++;
+
+            // Reset automático por inactividad
+            if (barsWithoutOrderActivity > 15 && orderSubmissionInProgress)
+            {
+                Print("Reset automático por inactividad en serie primaria");
+                ResetOrderState();
+            }
+
+            ActualizarEstadoPosicion();
+
+            if (esperandoCierre || orderSubmissionInProgress)
+            {
+                return;
+            }
+
+            // Gestión de cooldown solo en serie primaria
+            if (ActivarCooldown && ManageCooldown())
+                return;
+
+            // Procesar señales pendientes de Renko
+            if (posicionActual == "ninguna")
+            {
+                ProcessPendingSignals();
+            }
+            else
+            {
+                // Gestión de trailing en serie primaria si hay movimiento favorable
+                GestionarTrailingPrimaria();
+            }
+        }
+
+        private void ProcesarSerieRenko()
+        {
+            // Detectar nuevo ladrillo Renko
+            DetectarNuevoLadrilloRenko();
+
+            // Buscar patrones solo si no hay posición o para señales contrarias
+            if (posicionActual == "ninguna")
+            {
+                if (!ActivarCooldown || barsAfterPositionClose == 0)
+                {
+                    BuscarPatronesRenko();
+                }
+            }
+            else
+            {
+                // Activar trailing si hay nuevo ladrillo favorable
+                GestionarTrailingConRenko();
+                // Buscar señales contrarias para reversal
+                BuscarSeñalContrariaRenko();
+            }
+        }
+        #endregion
+
+        #region Detección de Patrones Renko
+        private void DetectarNuevoLadrilloRenko()
+        {
+            if (CurrentBars[1] < 1) return;
+            double currentRenkoClose = Closes[1][0];
+            newRenkoBrick = false;
+
+            // Verificar si hay un nuevo ladrillo
+            if (lastRenkoClose != 0 && Math.Abs(currentRenkoClose - lastRenkoClose) >= (TamañoRenko * TickSize * 0.9))
+            {
+                newRenkoBrick = true;
+
+                // Determinar dirección del nuevo ladrillo
+                if (currentRenkoClose > lastRenkoClose)
+                {
+                    lastRenkoBrickDirection = "alcista";
+                    Print($"[RENKO] NUEVO LADRILLO ALCISTA: {lastRenkoClose:F2} -> {currentRenkoClose:F2}");
+                }
+                else
+                {
+                    lastRenkoBrickDirection = "bajista";
+                    Print($"[RENKO] NUEVO LADRILLO BAJISTA: {lastRenkoClose:F2} -> {currentRenkoClose:F2}");
+                }
+            }
+            lastRenkoClose = currentRenkoClose;
+        }
+
+        private void BuscarPatronesRenko()
+        {
+            if (CurrentBars[1] < 3) return; // Necesitamos al menos 3 barras para el patrón
+            bool newLongPattern = DetectarPatronAlcistaRenko();
+            bool newShortPattern = DetectarPatronBajistaRenko();
+
+            // Aplicar filtros de tipo de entrada
+            if (TipoEntradas == TipoEntradasPermitidas.SoloLong)
+            {
+                newShortPattern = false;
+            }
+            else if (TipoEntradas == TipoEntradasPermitidas.SoloShort)
+            {
+                newLongPattern = false;
+            }
+
+            // Evitar señales duplicadas en la misma barra Renko
+            if (newLongPattern && (!longPatternDetected || patternDetectionBar != CurrentBars[1]))
+            {
+                longPatternDetected = true;
+                shortPatternDetected = false;
+                patternDetectionBar = CurrentBars[1];
+                pendingLongSignal = true;
+                Print($"[RENKO] PATRÓN ALCISTA detectado en barra {CurrentBars[1]} - Señal pendiente");
+            }
+            else if (newShortPattern && (!shortPatternDetected || patternDetectionBar != CurrentBars[1]))
+            {
+                shortPatternDetected = true;
+                longPatternDetected = false;
+                patternDetectionBar = CurrentBars[1];
+                pendingShortSignal = true;
+                Print($"[RENKO] PATRÓN BAJISTA detectado en barra {CurrentBars[1]} - Señal pendiente");
+            }
+        }
+
+        private bool DetectarPatronAlcistaRenko()
+        {
+            // Patrón: 2 ladrillos bajistas + 1 ladrillo alcista en Renko
+            try
+            {
+                return (Closes[1][2] < Opens[1][2] &&
+                        Closes[1][1] < Opens[1][1] &&
+                        Closes[1][0] > Opens[1][0]);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private bool DetectarPatronBajistaRenko()
+        {
+            // Patrón: 2 ladrillos alcistas + 1 ladrillo bajista en Renko
+            try
+            {
+                return (Closes[1][2] > Opens[1][2] &&
+                        Closes[1][1] > Opens[1][1] &&
+                        Closes[1][0] < Opens[1][0]);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void BuscarSeñalContrariaRenko()
+        {
+            if (CurrentBars[1] < 3) return;
+            bool newLongPattern = DetectarPatronAlcistaRenko();
+            bool newShortPattern = DetectarPatronBajistaRenko();
+
+            // Aplicar filtros
+            if (TipoEntradas == TipoEntradasPermitidas.SoloLong)
+            {
+                newShortPattern = false;
+            }
+            else if (TipoEntradas == TipoEntradasPermitidas.SoloShort)
+            {
+                newLongPattern = false;
+            }
+
+            if (posicionActual == "larga" && newShortPattern)
+            {
+                Print("[RENKO] SEÑAL CONTRARIA: Cerrando LARGA para CORTA");
+                CerrarPosicionYPreparar("corta");
+            }
+            else if (posicionActual == "corta" && newLongPattern)
+            {
+                Print("[RENKO] SEÑAL CONTRARIA: Cerrando CORTA para LARGA");
+                CerrarPosicionYPreparar("larga");
+            }
+        }
+        #endregion
+
+        #region Gestión de Trailing
+        private void GestionarTrailingConRenko()
+        {
+            if (!ActivarTrailing || !newRenkoBrick) return;
+            if (posicionActual == "larga" && lastRenkoBrickDirection == "alcista")
+            {
+                GestionarTrailingLong();
+            }
+            else if (posicionActual == "corta" && lastRenkoBrickDirection == "bajista")
+            {
+                GestionarTrailingShort();
+            }
+        }
+
+        private void GestionarTrailingPrimaria()
+        {
+            if (!ActivarTrailing || !isTrailingActive) return;
+
+            // Trailing adicional basado en movimiento de la serie primaria
+            if (posicionActual == "larga")
+            {
+                double currentPrice = Closes[0][0];
+                if (currentPrice > entryPrice + (PasoTrailing * 2 * TickSize))
+                {
+                    double nuevoStopLoss = currentPrice - (PasoTrailing * TickSize);
+                    SetStopLoss("Long_Tapon_V4", CalculationMode.Price, nuevoStopLoss, false);
+
+                    if (MostrarSeñales)
+                    {
+                        Draw.Dot(this, "TrailingPrimaria_" + CurrentBars[0], false, 0, nuevoStopLoss, Brushes.Cyan);
+                    }
+                    Print($"[PRIMARIA] TRAILING actualizado: {nuevoStopLoss:F2}");
+                }
+            }
+            else if (posicionActual == "corta")
+            {
+                double currentPrice = Closes[0][0];
+                if (currentPrice < entryPrice - (PasoTrailing * 2 * TickSize))
+                {
+                    double nuevoStopLoss = currentPrice + (PasoTrailing * TickSize);
+                    SetStopLoss("Short_Tapon_V4", CalculationMode.Price, nuevoStopLoss, false);
+
+                    if (MostrarSeñales)
+                    {
+                        Draw.Dot(this, "TrailingPrimaria_" + CurrentBars[0], false, 0, nuevoStopLoss, Brushes.Cyan);
+                    }
+                    Print($"[PRIMARIA] TRAILING actualizado: {nuevoStopLoss:F2}");
+                }
+            }
+        }
+
+        private void GestionarTrailingLong()
+        {
+            if (!breakEvenActivated)
+            {
+                // Activar breakeven en primer ladrillo favorable
+                double breakEvenLevel = entryPrice + (OffsetBreakeven * TickSize);
+
+                if (breakEvenLevel < Closes[0][0])
+                {
+                    SetStopLoss("Long_Tapon_V4", CalculationMode.Price, breakEvenLevel, false);
+                    breakEvenActivated = true;
+                    isTrailingActive = true;
+
+                    if (MostrarSeñales)
+                    {
+                        Draw.Diamond(this, "BreakEven_" + CurrentBars[0], false, 0, breakEvenLevel, Brushes.Yellow);
+                    }
+                    Print($"[RENKO] BREAKEVEN activado: {breakEvenLevel:F2}");
+                }
+            }
+            else if (isTrailingActive)
+            {
+                // Mover trailing con cada ladrillo favorable
+                double nuevoStopLoss = Closes[0][0] - (PasoTrailing * TickSize);
+                SetStopLoss("Long_Tapon_V4", CalculationMode.Price, nuevoStopLoss, false);
+
+                if (MostrarSeñales)
+                {
+                    Draw.Dot(this, "TrailingRenko_" + CurrentBars[0], false, 0, nuevoStopLoss, Brushes.Orange);
+                }
+                Print($"[RENKO] TRAILING actualizado: {nuevoStopLoss:F2}");
+            }
+        }
+
+        private void GestionarTrailingShort()
+        {
+            if (!breakEvenActivated)
+            {
+                // Activar breakeven en primer ladrillo favorable
+                double breakEvenLevel = entryPrice - (OffsetBreakeven * TickSize);
+
+                if (breakEvenLevel > Closes[0][0])
+                {
+                    SetStopLoss("Short_Tapon_V4", CalculationMode.Price, breakEvenLevel, false);
+                    breakEvenActivated = true;
+                    isTrailingActive = true;
+
+                    if (MostrarSeñales)
+                    {
+                        Draw.Diamond(this, "BreakEven_" + CurrentBars[0], false, 0, breakEvenLevel, Brushes.Yellow);
+                    }
+                    Print($"[RENKO] BREAKEVEN activado: {breakEvenLevel:F2}");
+                }
+            }
+            else if (isTrailingActive)
+            {
+                // Mover trailing con cada ladrillo favorable
+                double nuevoStopLoss = Closes[0][0] + (PasoTrailing * TickSize);
+                SetStopLoss("Short_Tapon_V4", CalculationMode.Price, nuevoStopLoss, false);
+
+                if (MostrarSeñales)
+                {
+                    Draw.Dot(this, "TrailingRenko_" + CurrentBars[0], false, 0, nuevoStopLoss, Brushes.Orange);
+                }
+                Print($"[RENKO] TRAILING actualizado: {nuevoStopLoss:F2}");
+            }
+        }
+        #endregion
+
+        #region Ejecución de Entradas
+        private void EjecutarEntradaAlcista()
+        {
+            if (orderSubmissionInProgress || posicionActual != "ninguna") return;
+
+            orderSubmissionInProgress = true;
+            barsWithoutOrderActivity = 0;
+
+            EnterLong(NumeroContratos, "Long_Tapon_V4");
+
+            if (MostrarSeñales)
+            {
+                Draw.ArrowUp(this, "EntryLong_" + CurrentBars[0], false, 0,
+                    Lows[0][0] - (3 * TickSize), Brushes.LimeGreen);
+                Draw.Text(this, "EntryTextLong_" + CurrentBars[0], "LONG MTF", 0,
+                    Lows[0][0] - (6 * TickSize), Brushes.LimeGreen);
+            }
+            Print($"[ENTRADA] LONG ejecutada en serie primaria - Precio: {Closes[0][0]:F2}");
+        }
+
+        private void EjecutarEntradaBajista()
+        {
+            if (orderSubmissionInProgress || posicionActual != "ninguna") return;
+
+            orderSubmissionInProgress = true;
+            barsWithoutOrderActivity = 0;
+
+            EnterShort(NumeroContratos, "Short_Tapon_V4");
+
+            if (MostrarSeñales)
+            {
+                Draw.ArrowDown(this, "EntryShort_" + CurrentBars[0], false, 0,
+                    Highs[0][0] + (3 * TickSize), Brushes.Red);
+                Draw.Text(this, "EntryTextShort_" + CurrentBars[0], "SHORT MTF", 0,
+                    Highs[0][0] + (6 * TickSize), Brushes.Red);
+            }
+            Print($"[ENTRADA] SHORT ejecutada en serie primaria - Precio: {Closes[0][0]:F2}");
+        }
+        #endregion
+
+        #region Gestión de Estado y Utilidades
+        private bool ManageCooldown()
+        {
+            if (waitingForFlatConfirmation || barsAfterPositionClose > 0)
+            {
+                barsAfterPositionClose++;
+            }
+
+            if (posicionActual == "ninguna")
+            {
+                if (waitingForFlatConfirmation)
+                {
+                    waitingForFlatConfirmation = false;
+                    barsAfterPositionClose = 1;
+                    Print($"[COOLDOWN] Iniciando cooldown de {cooldownBars} barras");
+                }
+
+                if (barsAfterPositionClose > 0 && barsAfterPositionClose <= cooldownBars)
+                {
+                    return true; // En cooldown
+                }
+
+                if (barsAfterPositionClose > cooldownBars)
+                {
+                    barsAfterPositionClose = 0;
+                    Print("[COOLDOWN] Cooldown finalizado");
+                }
+            }
+            return false;
+        }
+
+        private void ProcessPendingSignals()
+        {
+            if (pendingLongSignal)
+            {
+                pendingLongSignal = false;
+                Print("[SEÑAL] Procesando señal LONG pendiente");
+                EjecutarEntradaAlcista();
+            }
+
+            if (pendingShortSignal)
+            {
+                pendingShortSignal = false;
+                Print("[SEÑAL] Procesando señal SHORT pendiente");
+                EjecutarEntradaBajista();
+            }
+        }
+
+        private void ActualizarEstadoPosicion()
+        {
+            string estadoAnterior = posicionActual;
+
+            if (Position.MarketPosition == MarketPosition.Flat)
+            {
+                posicionActual = "ninguna";
+            }
+            else if (Position.MarketPosition == MarketPosition.Long)
+            {
+                posicionActual = "larga";
+            }
+            else if (Position.MarketPosition == MarketPosition.Short)
+            {
+                posicionActual = "corta";
+            }
+
+            // Ejecutar dirección pendiente
+            if (estadoAnterior != "ninguna" && posicionActual == "ninguna" && proximaDireccion != "ninguna")
+            {
+                Print($"[CAMBIO] Ejecutando dirección pendiente: {proximaDireccion}");
+                esperandoCierre = false;
+
+                if (proximaDireccion == "larga")
+                {
+                    EjecutarEntradaAlcista();
+                }
+                else if (proximaDireccion == "corta")
+                {
+                    EjecutarEntradaBajista();
+                }
+                proximaDireccion = "ninguna";
+            }
+        }
+
+        private void CerrarPosicionYPreparar(string nuevaDireccion)
+        {
+            if (esperandoCierre) return;
+
+            proximaDireccion = nuevaDireccion;
+            esperandoCierre = true;
+
+            if (posicionActual == "larga")
+            {
+                ExitLong("CierreParaCambio");
+                Print($"[CIERRE] Cerrando posición LONG para cambiar a {nuevaDireccion}");
+            }
+            else if (posicionActual == "corta")
+            {
+                ExitShort("CierreParaCambio");
+                Print($"[CIERRE] Cerrando posición SHORT para cambiar a {nuevaDireccion}");
+            }
+        }
+
+        private void ResetOrderState()
+        {
+            orderSubmissionInProgress = false;
+            barsWithoutOrderActivity = 0;
+            Print("[RESET] Estado de órdenes reseteado");
+        }
+
+        private void ResetAllVariables()
+        {
+            entryPrice = 0;
+            isTrailingActive = false;
+            breakEvenActivated = false;
+            posicionActual = "ninguna";
+            esperandoCierre = false;
+            proximaDireccion = "ninguna";
+
+            waitingForFlatConfirmation = false;
+            pendingLongSignal = false;
+            pendingShortSignal = false;
+            barsAfterPositionClose = 0;
+            longPatternDetected = false;
+            shortPatternDetected = false;
+            patternDetectionBar = -1;
+
+            lastRenkoClose = 0;
+            newRenkoBrick = false;
+            lastRenkoBrickDirection = "ninguna";
+
+            ResetOrderState();
+            Print("[RESET] Reset completo realizado");
+        }
+
+        protected override void OnPositionUpdate(Position position, double averagePrice,
+            int quantity, MarketPosition marketPosition)
+        {
+            if (marketPosition == MarketPosition.Flat)
+            {
+                Print("[POSICIÓN] Posición cerrada - Reset variables");
+                entryPrice = 0;
+                isTrailingActive = false;
+                breakEvenActivated = false;
+                posicionActual = "ninguna";
+                esperandoCierre = false;
+
+                if (ActivarCooldown)
+                {
+                    waitingForFlatConfirmation = true;
+                }
+                ResetOrderState();
+            }
+            else if (marketPosition == MarketPosition.Long || marketPosition == MarketPosition.Short)
+            {
+                entryPrice = averagePrice;
+                orderSubmissionInProgress = false;
+
+                if (marketPosition == MarketPosition.Long)
+                {
+                    posicionActual = "larga";
+                    double initialStopLoss = entryPrice - (StopLossTicks * TickSize);
+                    SetStopLoss("Long_Tapon_V4", CalculationMode.Price, initialStopLoss, false);
+                    Print($"[POSICIÓN] LONG confirmada - Entry: {entryPrice:F2}, Stop: {initialStopLoss:F2}");
+                }
+                else
+                {
+                    posicionActual = "corta";
+                    double initialStopLoss = entryPrice + (StopLossTicks * TickSize);
+                    SetStopLoss("Short_Tapon_V4", CalculationMode.Price, initialStopLoss, false);
+                    Print($"[POSICIÓN] SHORT confirmada - Entry: {entryPrice:F2}, Stop: {initialStopLoss:F2}");
+                }
+
+                // Limpiar señales pendientes
+                pendingLongSignal = false;
+                pendingShortSignal = false;
+                longPatternDetected = false;
+                shortPatternDetected = false;
+                esperandoCierre = false;
+
+                isTrailingActive = false;
+                breakEvenActivated = false;
+                waitingForFlatConfirmation = false;
+                barsAfterPositionClose = 0;
+            }
+        }
+
+        protected override void OnExecutionUpdate(Execution execution, string executionId,
+            double price, int quantity, MarketPosition marketPosition, string orderId, DateTime time)
+        {
+            barsWithoutOrderActivity = 0;
+
+            if (execution.Order.OrderAction == OrderAction.SellShort || execution.Order.OrderAction == OrderAction.Buy)
+            {
+                Print($"[EJECUCIÓN] Entrada ejecutada: {execution.Order.OrderAction} a {price:F2}");
+            }
+            else
+            {
+                Print($"[EJECUCIÓN] Salida ejecutada: {execution.Order.OrderAction} a {price:F2}");
+            }
+        }
+        #endregion
+
+        #region Properties
+        [NinjaScriptProperty]
+        [Range(1, 100)]
+        [Display(Name = "Tamaño Renko", Description = "Tamaño de los ladrillos Renko para señales",
+            Order = 1, GroupName = "Multi-Timeframe")]
+        public int TamañoRenko { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0, int.MaxValue)]
+        [Display(Name = "Offset de Entrada", Description = "Ticks de desplazamiento en ejecución 1min",
+            Order = 2, GroupName = "Parámetros de Entrada")]
+        public int OffsetEntrada { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name = "Número de Contratos", Description = "Cantidad de contratos por operación",
+            Order = 3, GroupName = "Parámetros de Entrada")]
+        public int NumeroContratos { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name = "Stop Loss (Ticks)", Description = "Distancia inicial del stop loss en ticks",
+            Order = 4, GroupName = "Gestión de Riesgo")]
+        public int StopLossTicks { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name = "Offset Breakeven", Description = "Ticks adicionales para el nivel de breakeven",
+            Order = 5, GroupName = "Gestión de Riesgo")]
+        public int OffsetBreakeven { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name = "Paso de Trailing", Description = "Distancia en ticks del trailing stop",
+            Order = 6, GroupName = "Gestión de Riesgo")]
+        public int PasoTrailing { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Activar Trailing", Description = "Habilitar trailing stop por ladrillos Renko",
+            Order = 7, GroupName = "Gestión de Riesgo")]
+        public bool ActivarTrailing { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Activar Cooldown", Description = "Habilitar período de enfriamiento",
+            Order = 8, GroupName = "Gestión de Riesgo")]
+        public bool ActivarCooldown { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(1, 10)]
+        [Display(Name = "Barras de Cooldown", Description = "Barras de espera después de cerrar posición",
+            Order = 9, GroupName = "Gestión de Riesgo")]
+        public int CooldownBars { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Mostrar Señales", Description = "Mostrar señales visuales en el gráfico",
+            Order = 10, GroupName = "Visualización")]
+        public bool MostrarSeñales { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Tipo de Entradas", Description = "Permitir solo entradas Long, Short, o ambas",
+            Order = 11, GroupName = "Control de Direcciones")]
+        public TipoEntradasPermitidas TipoEntradas { get; set; }
+        #endregion
+    }
+}
